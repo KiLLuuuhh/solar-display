@@ -7,22 +7,28 @@
 substitutions:
   name: solar-display
   friendly_name: Solar Display
-  # Entities from your HA (see homeassistant/packages/solar_display.yaml)
-  solar_power_entity: sensor.REPLACE_ME_solar_power   # live solar power in W
+  # Entities from homeassistant/packages/solar_display.yaml (the Huawei
+  # inverter is wired in there, nothing to change here)
+  solar_power_entity: sensor.solar_display_solar_power
   solar_today_entity: sensor.solar_display_solar_today
-  grid_today_entity: sensor.solar_display_grid_today
   solar_history_entity: sensor.solar_display_solar_history
-  grid_history_entity: sensor.solar_display_grid_history
+  cons_power_entity: sensor.solar_display_consumption_power
+  cons_today_entity: sensor.solar_display_consumption_today
+  cons_history_entity: sensor.solar_display_consumption_history
   stay_awake_entity: input_boolean.solar_display_stay_awake
   # Refresh schedule
   sleep_duration: 15min
   night_start_hour: "22"   # from this hour on ...
   night_end_hour: "6"      # ... until this hour: sleep through
   wake_time: "06:00:00"
+  # First flash: esphome -s never_sleep true run solar-display.yaml
+  # (stays awake so HA can adopt it, then flash again without -s)
+  never_sleep: "false"
 
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  area: Gang
   on_boot:
     priority: -100
     then:
@@ -47,7 +53,7 @@ esphome:
 esp32:
   board: esp32-s3-devkitc-1
   variant: esp32s3
-  flash_size: 8MB
+  flash_size: 16MB
   framework:
     type: esp-idf
 
@@ -88,6 +94,7 @@ deep_sleep:
   wakeup_pin:              # KEY0 wakes the display for an immediate refresh
     number: GPIO2
     inverted: true
+    allow_other_uses: true
     mode:
       input: true
       pullup: true
@@ -97,7 +104,9 @@ script:
     then:
       - if:
           condition:
-            binary_sensor.is_on: stay_awake
+            or:
+              - binary_sensor.is_on: stay_awake
+              - lambda: return ${never_sleep};
           then:
             - logger.log: "Stay-awake is on, not sleeping"
           else:
@@ -132,6 +141,22 @@ switch:
     internal: true
 
 binary_sensor:
+  - platform: gpio         # same key while awake (stay-awake, OTA): redraw
+    id: key0
+    internal: true
+    pin:
+      number: GPIO2
+      inverted: true
+      allow_other_uses: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - logger.log: "KEY0 pressed, refreshing"
+      - component.update: epaper
+
   - platform: homeassistant
     id: stay_awake
     entity_id: ${stay_awake_entity}
@@ -150,8 +175,11 @@ sensor:
     id: solar_today
     entity_id: ${solar_today_entity}
   - platform: homeassistant
-    id: grid_today
-    entity_id: ${grid_today_entity}
+    id: cons_power
+    entity_id: ${cons_power_entity}
+  - platform: homeassistant
+    id: cons_today
+    entity_id: ${cons_today_entity}
 
   - platform: adc
     id: battery_voltage
@@ -199,8 +227,8 @@ text_sensor:
     entity_id: ${solar_history_entity}
     attribute: csv
   - platform: homeassistant
-    id: grid_hist
-    entity_id: ${grid_history_entity}
+    id: cons_hist
+    entity_id: ${cons_history_entity}
     attribute: csv
 
 font:
@@ -229,8 +257,8 @@ display:
         it.print(x + bw + 8, y + 34, id(f_med), unit);
       };
 
-      // 24 bars from a "1;2;3" history string, newest on the right
-      auto bars = [&](int x, int y, int w, int h, const std::string &csv, const char *title) {
+      // "1;2;3" history string -> values (Wh per hour, newest last)
+      auto parse = [](const std::string &csv) {
         std::vector<float> v;
         size_t start = 0;
         while (start <= csv.size()) {
@@ -239,51 +267,98 @@ display:
           if (end > start) v.push_back(atof(csv.substr(start, end - start).c_str()));
           start = end + 1;
         }
-        it.print(x, y, id(f_small), title);
-        int cy = y + 32, ch = h - 32 - 18;
-        it.line(x, cy + ch, x + w, cy + ch);
-        if (v.empty()) {
-          it.print(x + w / 2, cy + ch / 2, id(f_tiny), TextAlign::CENTER, "collecting data...");
+        return v;
+      };
+
+      // 50 % checkerboard fill, reads as grey on the 1-bit panel
+      auto dither = [&](int x0, int y0, int x1, int y1) {
+        for (int yy = y0; yy <= y1; yy++)
+          for (int xx = x0 + (yy & 1); xx <= x1; xx += 2) it.draw_pixel_at(xx, yy);
+      };
+
+      // Last 24 h: solar as grey bars, consumption as a step line on top.
+      // Where the grey rises above the line, solar covers the consumption.
+      auto chart = [&](int x, int y, int w, int h) {
+        std::vector<float> sol = parse(id(solar_hist).state), con = parse(id(cons_hist).state);
+        int tw, bx, by, bh;
+        it.get_text_bounds(0, 0, "consumption", id(f_tiny), TextAlign::TOP_LEFT, &bx, &by, &tw, &bh);
+        it.print(x + w, y + 4, id(f_tiny), TextAlign::TOP_RIGHT, "consumption");
+        it.filled_rectangle(x + w - tw - 30, y + 12, 22, 3);
+        int sw;
+        it.get_text_bounds(0, 0, "solar", id(f_tiny), TextAlign::TOP_LEFT, &bx, &by, &sw, &bh);
+        int lx = x + w - tw - 44;
+        it.print(lx, y + 4, id(f_tiny), TextAlign::TOP_RIGHT, "solar");
+        dither(lx - sw - 22, y + 6, lx - sw - 8, y + 20);
+
+        // plot area right of the kWh scale
+        const int lw = 48;
+        int px = x + lw, pw = w - lw;
+        int cy = y + 32, ch = h - 32 - 18, base = cy + ch;
+        it.print(x, y + 4, id(f_tiny), "kWh");
+        it.line(px, base, px + pw, base);
+        it.print(px, base + 2, id(f_tiny), "-24h");
+        it.print(px + pw / 2, base + 2, id(f_tiny), TextAlign::TOP_CENTER, "-12h");
+        it.print(px + pw, base + 2, id(f_tiny), TextAlign::TOP_RIGHT, "now");
+        if (sol.empty() && con.empty()) {
+          it.print(px + pw / 2, cy + ch / 2, id(f_tiny), TextAlign::CENTER, "collecting data...");
           return;
         }
         float vmax = 1;
-        for (float f : v) vmax = std::max(vmax, f);
+        for (float f : sol) vmax = std::max(vmax, f);
+        for (float f : con) vmax = std::max(vmax, f);
+        // round scale: 1/2/2.5/5 x 10^n Wh steps, 3-4 gridlines up to the top
+        float raw = vmax / 4, mag = powf(10, floorf(log10f(raw))), step = 10 * mag;
+        for (float m : {1.0f, 2.0f, 2.5f, 5.0f})
+          if (m * mag >= raw) { step = m * mag; break; }
+        float top = ceilf(vmax / step) * step;
         const int n = 24;
-        int slot = w / n;
-        int offset = n - (int) v.size();
-        for (size_t i = 0; i < v.size(); i++) {
-          int bh = (int) (v[i] / vmax * (ch - 2));
-          if (bh > 0) it.filled_rectangle(x + (offset + i) * slot + 1, cy + ch - bh, slot - 2, bh);
+        const float slot = (float) pw / n;
+        auto sx = [&](int i) { return px + (int) (i * slot); };         // slot i left edge
+        auto sy = [&](float v) { return base - (int) (v / top * (ch - 2)); };
+
+        it.print(px - 8, base, id(f_tiny), TextAlign::CENTER_RIGHT, "0");
+        for (int k = 1; k * step <= top + step / 2; k++) {
+          int yy = sy(k * step);
+          for (int xx = px; xx <= px + pw; xx += 4) it.draw_pixel_at(xx, yy);
+          it.printf(px - 8, yy, id(f_tiny), TextAlign::CENTER_RIGHT, "%g", k * step / 1000);
         }
-        char buf[24];
-        snprintf(buf, sizeof(buf), "max %.0f Wh", vmax);
-        it.print(x + w, y + 4, id(f_tiny), TextAlign::TOP_RIGHT, buf);
-        it.print(x, cy + ch + 2, id(f_tiny), "-24h");
-        it.print(x + w, cy + ch + 2, id(f_tiny), TextAlign::TOP_RIGHT, "now");
+
+        int off = n - (int) sol.size();
+        for (size_t i = 0; i < sol.size(); i++)
+          if (sol[i] > 0) dither(sx(off + i) + 1, sy(sol[i]), sx(off + i + 1) - 2, base - 1);
+
+        // step line, drawn twice: a white halo keeps it readable over the grey
+        off = n - (int) con.size();
+        for (int pass = 0; pass < 2; pass++) {
+          int t = pass == 0 ? 7 : 3;
+          Color c = pass == 0 ? COLOR_OFF : COLOR_ON;
+          for (size_t i = 0; i < con.size(); i++) {
+            int x0 = sx(off + i), x1 = sx(off + i + 1), yv = sy(con[i]);
+            it.filled_rectangle(x0 - t / 2, yv - t / 2, x1 - x0 + t, t, c);
+            if (i > 0) {
+              int yp = sy(con[i - 1]);
+              it.filled_rectangle(x0 - t / 2, std::min(yp, yv) - t / 2, t, std::abs(yv - yp) + t, c);
+            }
+          }
+        }
+        it.line(px, base, px + pw, base);
       };
 
-      char num[16];
+      // Title, live power (W / kW) and today's energy for one side
+      auto side = [&](int x, const char *title, float w, float kwh) {
+        char num[16];
+        it.print(x, 16, id(f_small), title);
+        if (std::isnan(w)) value(x, 44, "--", "W");
+        else if (w >= 1000) { snprintf(num, sizeof(num), "%.2f", w / 1000); value(x, 44, num, "kW"); }
+        else { snprintf(num, sizeof(num), "%.0f", w); value(x, 44, num, "W"); }
+        if (!std::isnan(kwh)) it.printf(x, 136, id(f_med), "today %.1f kWh", kwh);
+      };
 
-      // --- Solar (left) ---
-      it.print(24, 16, id(f_small), "SOLAR NOW");
-      float pw = id(solar_power).state;
-      if (std::isnan(pw)) value(24, 44, "--", "W");
-      else if (pw >= 1000) { snprintf(num, sizeof(num), "%.2f", pw / 1000); value(24, 44, num, "kW"); }
-      else { snprintf(num, sizeof(num), "%.0f", pw); value(24, 44, num, "W"); }
-      if (!std::isnan(id(solar_today).state))
-        it.printf(24, 136, id(f_med), "today %.1f kWh", id(solar_today).state);
-
+      side(24, "SOLAR NOW", id(solar_power).state, id(solar_today).state);
       it.line(400, 20, 400, 176);
+      side(424, "CONSUMPTION NOW", id(cons_power).state, id(cons_today).state);
 
-      // --- Grid (right) ---
-      it.print(424, 16, id(f_small), "GRID TODAY");
-      float gk = id(grid_today).state;
-      if (std::isnan(gk)) value(424, 44, "--", "kWh");
-      else { snprintf(num, sizeof(num), "%.1f", gk); value(424, 44, num, "kWh"); }
-
-      // --- Charts ---
-      bars(24, 196, 352, 250, id(solar_hist).state, "Solar per hour");
-      bars(424, 196, 352, 250, id(grid_hist).state, "Grid per hour");
+      chart(24, 196, 752, 250);
 
       // --- Footer ---
       auto now = id(ha_time).now();

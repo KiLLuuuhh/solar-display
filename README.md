@@ -18,26 +18,28 @@ case/solar_display_case.scad             parametric 2-part case (OpenSCAD)
 | Seeed XIAO ePaper Display Board EE04 | XIAO ESP32-S3 Plus, set the jumper to **24-pin** |
 | LiPo 1S 3.7 V **4000 mAh, size 606090** (6 × 60 × 90 mm) | with protection circuit (PCM), JST-PH 2.0 connector |
 | 24-pin 0.5 mm FPC/FFC extension: adapter board + ~10 cm FFC cable | the panel's 24 mm FPC tail can't reach the EE04 connector (see Case) |
-| 4 × M3 heat-set inserts (Ø4 mm hole, ≤6 mm long), 4 × M3×8 countersunk screws | lid |
-| 4 × M2×6 self-tapping screws | board onto the lid standoffs |
-| Foam tape ~1 mm, double-sided tape | pads → panel back, board → lid |
-| 2 wall screws, head Ø ≤ 8 mm | keyholes, 100 mm apart |
+| Foam tape 1.5 mm and 1 mm | between board and battery, on the two pressure pads |
+| Thin double-sided tape | panel border → front plate, adapter → panel back, battery → lid, antenna |
+| 2 × countersunk wood screws Ø4 mm + plugs | wall cradle, 100 mm apart |
+| or 2 × nails / screws, shank ≤ 3.5 mm, head 5–8 mm | keyhole lid instead of the cradle, 100 mm apart, sticking out 3–4 mm |
+
+No screws or inserts in the case itself: the lid snaps on.
 
 ### Battery
 
-The 606090 cell fits flat behind the panel next to the board, keeps the case at
-about 20 mm deep and gives roughly **5 months** at a refresh every 15 minutes
+The 606090 cell sits behind the board, keeps the case at about 20 mm deep and
+gives roughly **5 months** at a refresh every 15 minutes
 during the day (estimate: ~0.35 mAh per wake, sleeping 22:00–06:00). Any other
 1S pouch cell works if you change the `batt_*` parameters in the case.
 
 - **Check the polarity before plugging it in.** Many cells sold with a JST-PH
   connector have red/black swapped compared to the board. Compare with the +/−
   marking on the EE04 and swap the pins in the plug if needed.
-- Only use cells with a protection circuit. The battery sits in its own pocket
-  so nothing presses on it.
+- Only use cells with a protection circuit. The battery sits in a ribbed frame
+  on the lid, on foam over the board.
 - Seeed doesn't publish the EE04's charge current. At a typical 100–200 mA,
-  a full charge of 4000 mAh takes about one day. To charge, lift the display off
-  the keyholes and plug in USB-C at the bottom.
+  a full charge of 4000 mAh takes about one day. To charge, lift the display
+  out of the cradle and plug in USB-C at the bottom.
 
 ## Pin map (EE04)
 
@@ -58,30 +60,40 @@ silkscreen KEY1 (next to the CHG LED) is GPIO2. Check that in the ESPHome logs.
 
 ### 1. Home Assistant
 
-1. Find your entities under *Developer tools → States*:
-   - solar power, in **W**
-   - power provider: check the unit (**kWh** = energy, **W** = power) and how
-     often `last_changed` moves (live vs. once a day)
-2. Copy `homeassistant/packages/solar_display.yaml` to `<config>/packages/`,
-   enable packages in `configuration.yaml` and replace the two `REPLACE_ME`
-   entities. If the provider entity is in W, use the commented integration
-   sensor in the package.
-3. Restart HA. The history sensors fill up one bar per hour.
+The display shows solar production against household consumption: two values
+at the top, and one 24 h chart with solar as a grey area and consumption as a
+line. Where the grey rises above the line, solar covers the consumption.
 
-If the provider only delivers data in daily batches, "Grid per hour" will show
-one big bar per day. In that case switch that chart to daily values later.
+Both values come from the Huawei SUN2000 via the FusionSolar App integration
+(cloud, a new value about every 5 minutes):
+
+| Entity | Source |
+|---|---|
+| `sensor.solar_display_solar_power` (W) | `sensor.fusion_solar_installation_…_panel_production_power` |
+| `sensor.solar_display_consumption_power` (W) | `sensor.fusion_solar_installation_…_house_load_power` (PV + grid draw − feed-in, from the Huawei meter) |
+| `…_energy`, `…_hourly`, `…_history` | integrated from the two powers above (chart) |
+| `…_solar_today`, `…_consumption_today` (kWh) | FusionSolar `panel_production_today` / `house_load_today` |
+
+1. Copy `homeassistant/packages/solar_display.yaml` to `<config>/packages/` and
+   enable packages in `configuration.yaml`.
+2. Restart HA. The history sensors fill up one bar per hour.
+
+To use other sources, change the two templates "Solar Display Solar Power" and
+"Solar Display Consumption Power" in the package (values in W). The firmware
+doesn't need to change.
 
 ### 2. Firmware
 
 ```sh
 cd esphome
 cp secrets.yaml.example secrets.yaml   # fill in, key: openssl rand -base64 32
-# set solar_power_entity at the top of solar-display.yaml
-esphome run solar-display.yaml          # first flash via USB-C
+esphome -s never_sleep true run solar-display.yaml   # first flash via USB-C, stays awake
 ```
 
-Then add the device in HA (*Settings → Devices → ESPHome*, usually
-auto-discovered). It exposes *Battery Level*, *Battery Voltage* and *WiFi
+Then add the device in HA (*Settings → Devices → ESPHome*, host
+`solar-display.local`, key from `secrets.yaml`) and flash again without
+`-s never_sleep true` (OTA works) so it sleeps normally. HA only reads the
+stay-awake helper once the device is added, hence the detour. It exposes *Battery Level*, *Battery Voltage* and *WiFi
 Signal*. Since the device declares deep sleep, HA keeps the last values while
 it sleeps.
 
@@ -94,57 +106,85 @@ it sleeps.
 
 ### 3. Case
 
-Open `case/solar_display_case.scad` in OpenSCAD, set `part` to `front` or
-`back`, render (F6) and export as STL. `assembly` shows both parts with the
-panel, battery and the real board model (`case/ref/ee04.stl`), `open` the
-same without the lid. Ready exports are in `case/stl/`.
+Same construction as the bus display case (snap-fit lid, board on posts,
+flexure button, optional wall cradle), scaled to the 7.5" panel.
 
-Outer size 187 × 132 × 19.6 mm. The dimensions come from:
+Open `case/solar_display_case.scad` in OpenSCAD, set `part` to `front`, `back`,
+`back_keyhole` or `cradle`, render (F6), export STL. Ready exports are in `case/stl/`.
+`assembly` and `open` show the parts with the panel, battery, FPC adapter and
+the real board model (`case/ref/ee04.stl`, not versioned; or set
+`show_board_model = false`).
+
+![Case mockup](docs/mockup-case.png)
+
+Outer size 187 × 128 × 19.6 mm. The panel sits in an 8 mm frame on all
+sides. The window has 11.3 mm of bezel at the top and sides and 17.6 mm at the
+bottom, because the visible area sits higher on the panel. The dimensions come from:
 - Panel: Waveshare *7.5inch e-Paper V2 Specification*. The active area is
   3.5 mm from the left, right and top edges and 9.78 mm from the FPC edge.
   The FPC tail is 22 mm wide and 24 mm long.
 - Board: Seeed's STEP model *XIAO ePaper Display Board EE04 v2* (80 × 41.2 mm,
   four Ø2.5 mm holes 74.9 × 36.2 mm apart).
 
-USB-C, the ON/OFF switch, RESET and the three keys all sit on one long edge of
-the EE04, and the 24-pin connector on the opposite one. So the board lies along
-the bottom wall (component side towards the panel), and the panel's short
-FPC tail connects through a 24-pin FFC extension.
+Stack, front to back: 1.2 front plate · panel · EE04 with its components facing
+the panel (PCB front at 8.3 mm, clear of the 5.6 mm battery connector) ·
+1.5 mm foam · battery · 2.0 lid. The board's I/O edge sits against the bottom
+wall. Three of its holes have posts with locating pins in the frame around the
+panel; the fourth sits over the panel. An OpenSCAD intersection of every printed
+part with the board model's component boxes, the panel and the battery is empty,
+except where the USB-C and switch reach into their openings.
 
-Bottom wall, seen from the back, left to right:
-- ON/OFF switch
-- RESET (pin hole, use a paper clip)
-- KEY3, KEY2, KEY1 (flexure buttons)
-- USB-C
+The panel's FPC tail is too short to reach the EE04's 24-pin connector on the
+far side of the board, so it connects through a 24-pin FFC extension.
 
-Seen from the front it's mirrored.
+Bottom wall, seen from the back, left to right: ON/OFF switch, RESET (pin
+hole), KEY1 (= GPIO2, flexure, wakes the display), USB-C. Seen from the front
+it's mirrored.
 
-Checked on the board: the button actuators sit 3.3 mm above the PCB back
-(`key_up`), stick out 0.46 mm past the PCB edge and travel about 0.1 mm.
-After the first print, tune `key_nub` in 0.1 mm steps:
-- no click: increase it
-- a button stays pressed or the tab bulges outward: decrease it
+Button: same design as in the bus display. The tongue is hinged near the lid
+and stops `key_gap` (1 mm) short of the button, so the board slides in past
+it; pressing bends it that far before the click. At 0 or below the button
+stays pressed and keeps waking the display.
 
-A pressed KEY1 keeps the display waking up and drains the battery.
+All parts print with one extruder and without supports:
+- front tray face down
+- lid outer face down (`part = "back"` is already flipped)
+- wall mount, pick one:
+  - `back` + cradle (base down): the case slides into the cradle from the top
+    and lifts out for charging.
+  - `back_keyhole` instead of `back`: two keyholes 100 mm apart, 28 mm below
+    the top edge. Hang it on two nails or screws (shank up to 3.5 mm, head
+    5–8 mm) that stick out 3–4 mm. Put the head through the round hole and
+    let the case slide down about 10 mm. The head pocket is open towards the
+    inside, so this lid prints without bridges too. The lid carries the
+    whole case here, so make sure all six tabs have clicked.
 
-Print in PETG or ASA (PLA can warp in a warm spot or in sun):
-- front tray face down, no supports
-- back lid outer face down (`part = "back"` is already flipped)
+PLA works if the display doesn't hang in direct sun or above a radiator;
+otherwise use PETG or ASA. In PrusaSlicer, turn supports off and set every
+extruder in *Multiple Extruders* to 1, otherwise the MMU preset puts supports
+on extruder 2.
 
 Assembly:
-1. Melt the inserts into the four posts.
-2. Put the panel into the pocket with the FPC at the bottom. Fold the FPC
-   tail gently behind the panel, never crease it, and plug it into the
-   extension adapter. Tape the adapter flat onto the panel back.
-3. Screw the board onto the lid standoffs (M2×6), components facing away from
-   the lid. Tape the battery into its pocket and stick 1 mm foam onto the four
-   pressure pads.
-4. Connect the FFC from the adapter to the EE04's 24-pin connector, then plug
-   in the battery and the antenna. The XIAO's flexible antenna goes on the
-   inside of the lid, away from the battery.
-5. Set the EE04 jumper to 24-pin. If the image comes out upside down, add
-   `rotation: 180` to the display in the ESPHome config.
-6. Screw the lid on and hang the case on two screws 100 mm apart.
+1. Tape the panel's border (outside the window) to the front plate, FPC tail
+   at the bottom. The ribs around the pocket locate it.
+2. Fold the FPC tail back over the panel's back without creasing it and plug
+   it into the adapter. Tape the adapter flat onto the panel back, about 8 mm
+   from the bottom edge. That's where the folded tail ends.
+3. Plug the FFC into the adapter, run it along the panel back to the area
+   above the board and loop it into the EE04's 24-pin connector (on the
+   board's top edge). If the screen stays blank, try the other FFC type.
+4. Set the EE04 jumper to 24-pin and connect the XIAO's FPC antenna.
+5. Put the EE04 component side down onto the three posts, I/O edge first:
+   tilt it so USB-C and the switch go into their openings, then lower it.
+6. Put the battery into the ribbed frame on the lid and tape it down, wires at
+   the right end (seen from the back) between the corner stubs. Stick 1.5 mm
+   foam on the battery where it lies over the board and 1 mm foam on the two
+   pressure pads. Stick the antenna onto the lid's free top-right area. Plug
+   the battery into the JST at the board's right end.
+7. Press the lid on until the six tabs click. To open it, push the hooks in
+   through the windows in the walls with a pin.
+8. If the image comes out upside down, add `rotation: 180` to the display in
+   the ESPHome config.
 
 ## Possible next steps
 
